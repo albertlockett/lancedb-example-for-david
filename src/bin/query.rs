@@ -174,9 +174,9 @@ async fn search(
     }
 
     println!(
-        "{}: {} us",
+        "{}: {} ms",
         table_name,
-        start.elapsed().as_micros()
+        start.elapsed().as_micros() as f64 / 1000.0
     );
     actix_web::HttpResponse::Ok().json(SearchResponse {
         query,

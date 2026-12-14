@@ -26,6 +26,18 @@ The server defaults to port 8000. Set an API token for bearer auth:
 export OMLX_API_TOKEN=your-token-here
 ```
 
+## Environment variables
+
+### `RUST_LOG`
+
+Controls logging verbosity for all binaries. LanceDB and other internal crates are visible at `debug`:
+
+| Level | Command |
+|-------|---------|
+| `info` | `cargo run --bin ingest ...` (default) |
+| `debug` | `RUST_LOG=debug cargo run --bin query ...` |
+| `trace` | `RUST_LOG=trace cargo run --bin optimize ...` |
+
 ## Build
 
 ```bash
