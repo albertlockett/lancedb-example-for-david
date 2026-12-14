@@ -61,7 +61,7 @@ pub async fn embed_text(
             )
         })();
 
-        match result {
+        match result.await {
             Ok(v) => return Ok(v),
             Err(e) => {
                 if attempt < 3 {

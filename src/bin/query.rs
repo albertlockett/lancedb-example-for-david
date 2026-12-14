@@ -1,10 +1,19 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use lancedb::query::{ExecutableQuery, QueryBase};
-use lancedb_caselaw_example::embed_text;
 use futures::TryStreamExt;
+use lancedb::query::{ExecutableQuery, QueryBase};
+use lancedb::DistanceType;
+use lancedb_caselaw_example::embed_text;
+use serde::Serialize;
+use std::sync::Arc;
 
-/// Search caselaw chunks by embedding similarity
+use actix_web::middleware::Logger;
+
+// ---------------------------------------------------------------------------
+// CLI arguments
+// ---------------------------------------------------------------------------
+
+/// Search caselaw chunks by embedding similarity (HTTP server)
 #[derive(Parser)]
 #[command(name = "query", about = "Search caselaw chunks by embedding similarity")]
 struct Args {
@@ -20,90 +29,197 @@ struct Args {
     #[arg(long, default_value = "Qwen3-Embedding-4B-4bit-DWQ")]
     embed_model: String,
 
-    /// LanceDB database path (passed to lancedb::connect)
+    /// LanceDB database path
     #[arg(long, default_value = "caselaw")]
     db: String,
 
-    /// Table name to query
-    #[arg(long, default_value = "chunks")]
-    table: String,
-
-    /// Search string
-    #[arg(required = true)]
-    query: String,
+    /// Server port
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
 }
+
+// ---------------------------------------------------------------------------
+// HTTP response types
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct SearchResponse {
+    query: String,
+    results: Vec<SearchResult>,
+}
+
+#[derive(Serialize)]
+struct SearchResult {
+    distance: f32,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct ErrorResponse {
+    error: String,
+}
+
+// ---------------------------------------------------------------------------
+// Shared state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct AppState {
+    db: Arc<lancedb::Connection>,
+    endpoint: String,
+    api_token: String,
+    embed_model: String,
+}
+
+// ---------------------------------------------------------------------------
+// Search handler
+// ---------------------------------------------------------------------------
+
+async fn search(
+    state: actix_web::web::Data<AppState>,
+    path: actix_web::web::Path<String>,
+    query: actix_web::web::Query<std::collections::HashMap<String, String>>,
+) -> actix_web::HttpResponse {
+    let table_name = path.into_inner();
+
+    let query = match query.get("q") {
+        Some(q) => q.clone(),
+        None => {
+            return actix_web::HttpResponse::BadRequest()
+                .json(ErrorResponse {
+                    error: "missing query parameter 'q'".to_string(),
+                })
+        }
+    };
+
+    // Open the table from the shared connection (cheap per-request)
+    let table = match state
+        .db
+        .open_table(&table_name)
+        .execute()
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            return actix_web::HttpResponse::NotFound()
+                .json(ErrorResponse {
+                    error: format!("table not found: {}", e),
+                })
+        }
+    };
+
+    let start = std::time::Instant::now();
+    let row_count = table.count_rows(None).await.unwrap_or(0);
+    println!("{}: {} rows", table_name, row_count);
+
+    // Embed the query
+    let query_vec = match embed_text(&query, &state.endpoint, &state.api_token, &state.embed_model)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return actix_web::HttpResponse::InternalServerError()
+                .json(ErrorResponse { error: e.to_string() })
+        }
+    };
+
+    // Run nearest-neighbor search
+    let results = match table
+        .query()
+        .nearest_to(query_vec.as_slice())
+        .expect("invalid query vector")
+        .distance_type(DistanceType::L2)
+        .limit(10)
+        .execute()
+        .await
+    {
+        Ok(stream) => match stream.try_collect::<Vec<_>>().await {
+            Ok(batches) => batches,
+            Err(e) => {
+                return actix_web::HttpResponse::InternalServerError()
+                    .json(ErrorResponse { error: e.to_string() })
+            }
+        },
+        Err(e) => {
+            return actix_web::HttpResponse::InternalServerError()
+                .json(ErrorResponse { error: e.to_string() })
+        }
+    };
+
+    // Extract results from Arrow batches
+    let mut search_results = Vec::new();
+    for batch in &results {
+        for j in 0..batch.num_rows() {
+            let text_col = batch.column_by_name("text");
+            let dist_col = batch
+                .column_by_name("_distance")
+                .and_then(|c| {
+                    c.as_ref()
+                        .as_any()
+                        .downcast_ref::<lancedb::arrow::arrow_array::Float32Array>()
+                });
+
+            let text = text_col
+                .and_then(|c| {
+                    c.as_ref().as_any().downcast_ref::<lancedb::arrow::arrow_array::StringArray>()
+                })
+                .map(|a| a.value(j).to_string());
+
+            let dist = dist_col.map(|a| a.value(j));
+
+            if let (Some(text), Some(dist)) = (text, dist) {
+                search_results.push(SearchResult { distance: dist, text });
+            }
+        }
+    }
+
+    println!(
+        "{}: {} us",
+        table_name,
+        start.elapsed().as_micros()
+    );
+    actix_web::HttpResponse::Ok().json(SearchResponse {
+        query,
+        results: search_results,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let start = std::time::Instant::now();
     let args = Args::parse();
+    env_logger::init();
 
-    println!("=== LanceDB Caselaw Query ===\n");
-    println!("Query:   \"{}\"", args.query);
-    println!("Endpoint: {}", args.endpoint);
-    println!("Model:    {}\n", args.embed_model);
-
-    // Embed the query string
-    println!("Embedding query string...");
-    let query_vec = embed_text(&args.query, &args.endpoint, &args.api_token, &args.embed_model)
-        .await
-        .context("failed to embed query")?;
-    println!("Query embedding dimensions: {}\n", query_vec.len());
-
-    // Open the LanceDB database and table
+    // Connect to LanceDB once
     let db = lancedb::connect(&args.db)
         .execute()
         .await
         .context("failed to open LanceDB database")?;
 
-    let table = db
-        .open_table(&args.table)
-        .execute()
-        .await
-        .context("failed to open table")?;
+    let state = AppState {
+        db: Arc::new(db),
+        endpoint: args.endpoint,
+        api_token: args.api_token,
+        embed_model: args.embed_model,
+    };
 
-    let row_count = table.count_rows(None).await?;
-    println!("Table contains {} rows\n", row_count);
+    println!("Listening on http://0.0.0.0:{}", args.port);
 
-    // Find nearest neighbors using cosine distance
-    println!("Searching for nearest neighbors...\n");
-    let results: Vec<_> = table
-        .query()
-        .nearest_to(query_vec.as_slice())?
-        .distance_type(lancedb::DistanceType::Cosine)
-        .limit(3)
-        .execute()
-        .await
-        .context("failed to run search query")?
-        .try_collect()
-        .await
-        .context("failed to collect search results")?;
+    actix_web::HttpServer::new(move || {
+        actix_web::App::new()
+            .app_data(actix_web::web::Data::new(state.clone()))
+            .wrap(Logger::new(
+                "%a \"%r\" %s %T \"%{Referer}i\" \"%{User-Agent}i\" %D",
+            ))
+            .route("/search/{table}", actix_web::web::get().to(search))
+    })
+    .bind(format!("0.0.0.0:{}", args.port))?
+    .run()
+    .await
+    .context("server failed")?;
 
-    println!("Top 3 results (cosine distance, lower is closer):");
-    let mut row_num = 0;
-    for batch in results.iter() {
-        for j in 0..batch.num_rows() {
-            row_num += 1;
-            println!("\n--- Result {} ---", row_num);
-
-            let text_col = batch.column_by_name("text");
-            let dist_col = batch
-                .column_by_name("_distance")
-                .and_then(|c| c.as_ref().as_any().downcast_ref::<lancedb::arrow::arrow_array::Float32Array>());
-
-            let text = text_col
-                .and_then(|c| c.as_ref().as_any().downcast_ref::<lancedb::arrow::arrow_array::StringArray>())
-                .map(|a| a.value(j));
-
-            let dist = dist_col.map(|a| a.value(j));
-
-            if let (Some(text), Some(dist)) = (text, dist) {
-                println!("  Distance: {:.4}", dist);
-                println!("  Text:     {}", text.lines().take(2).collect::<Vec<_>>().join("…"));
-            }
-        }
-    }
-
-    println!("\n=== Query complete ===");
     Ok(())
 }

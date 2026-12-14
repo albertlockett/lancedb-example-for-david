@@ -23,7 +23,7 @@ omlx serve --model ~/.omlx/models/nomicai-modernbert-embed-base-4bit
 The server defaults to port 8000. Set an API token for bearer auth:
 
 ```bash
-export OMLX_API_TOKEN=timequake_99
+export OMLX_API_TOKEN=your-token-here
 ```
 
 ## Build
@@ -40,10 +40,12 @@ Chunk a text file, generate embeddings, and write to LanceDB. Memory usage stays
 cargo run --bin ingest \
   -- --input-file data/enwik9 \
   --endpoint http://localhost:8000/v1/embeddings \
-  --api-token timequake_99
+  --api-token your-token-here
 ```
 
 ### Ingest options
+
+The options might be out of date .. for better reference read the source
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -51,10 +53,11 @@ cargo run --bin ingest \
 | `--api-token` | *(empty)* | oMLX bearer token |
 | `--embed-model` | `Qwen3-Embedding-4B-4bit-DWQ` | Model name sent to oMLX |
 | `--db` | `caselaw` | LanceDB database path |
-| `--table` | `chunks` | Table name |
+| `--table` | `chunks` | Table name to create |
+| `--input-file` | *(required)* | File from which to read text to embed |
 | `--chunk-size` | `256` | Words per chunk |
 | `--batch-size` | `100` | Embeddings per HTTP request |
-| `--max-rows` | `10000` | Total rows to write |
+| `--max-rows` | `10000` | Maximum total rows to write |
 | `--overwrite` | *(off)* | Drop and recreate the table |
 
 By default, `--overwrite` is off. The first run creates the table; subsequent runs append.
@@ -67,23 +70,36 @@ cargo run --bin ingest -- --input-file data/enwik9 ...
 cargo run --bin ingest -- --input-file data/other.txt ...
 ```
 
-## Query
+## Query (HTTP Server)
 
-Search the indexed chunks by semantic similarity.
+Run the query binary to start an HTTP server that serves semantic search:
 
 ```bash
-cargo run --bin query -- --endpoint http://localhost:8000/v1/embeddings \
-  --api-token timequake_99 "standing ovation"
+cargo run --bin query \
+  -- --endpoint http://localhost:8000/v1/embeddings \
+  --api-token your-token-here
 ```
 
-### Query options
+Then search with curl:
+
+```bash
+curl "http://localhost:8080/search/chunks?q=standing+ovation"
+```
+
+### Server options
+
+The options might be out of date .. for better reference read the source
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--endpoint` | *(empty)* | Embedding API URL |
+| `--api-token` | *(empty)* | oMLX bearer token |
+| `--embed-model` | `Qwen3-Embedding-4B-4bit-DWQ` | Model name sent to oMLX |
 | `--db` | `caselaw` | LanceDB database path |
-| `--table` | `chunks` | Table name |
+| `--port` | `8080` | Server listen port |
 
-The search string is a required positional argument. Results show the top 3 closest chunks by cosine distance.
+The table name goes in the URL path: `GET /search/{table}?q=<query>`.
+Returns the top 10 closest chunks by L2 distance as JSON.
 
 ## Optimize
 
@@ -110,10 +126,10 @@ This performs two steps:
 ## Architecture
 
 ```
-┌─────────┐    ┌──────────┐    ┌─────────┐    ┌────────┐
+┌──────────┐    ┌───────────┐    ┌─────────┐    ┌────────┐
 │   File   │───▶│  Chunks   │───▶│  Embed  │───▶│ LanceDB│
 │ (stream) │    │ (batch)   │    │ (HTTP)  │    │  table │
-└─────────┘    └──────────┘    └─────────┘    └────────┘
+└──────────┘    └───────────┘    └─────────┘    └────────┘
 ```
 
 - **ChunkIterator** reads line-by-line, emits one chunk at a time — never accumulates more than one batch in memory.
@@ -126,6 +142,7 @@ This performs two steps:
 |-------|--------|------------|-------|
 | `Qwen3-Embedding-4B-4bit-DWQ` | 4B | 2560 | Slow (~3-5s/emb) |
 | `nomicai-modernbert-embed-base-4bit` | 0.1B | 768 | Fast (~0.1-0.5s/emb) |
-| `bge-small-en-v1.5` | 33M | 384 | Fastest |
+
+Or use whatever other model you have installed.
 
 Change the model with `--embed-model`. LanceDB handles any dimension.

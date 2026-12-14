@@ -122,6 +122,7 @@ impl ChunkIterator {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    env_logger::init();
 
     let input_path = args.input_file.as_ref().ok_or_else(|| {
         anyhow::anyhow!("Please provide --input-file to specify the file to ingest")
