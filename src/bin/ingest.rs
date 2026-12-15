@@ -60,6 +60,10 @@ struct Args {
     max_rows: usize,
 
     /// Automatically skip already-ingested chunks (count rows in existing table)
+    ///
+    /// WARNING: DO NOT USE if you're going to insert multiple files simultaneously
+    /// by running multiple instances of the ingest job as this will naively read
+    /// how many rows in the table and skip ahead
     #[arg(long)]
     auto_skip: bool,
 }
