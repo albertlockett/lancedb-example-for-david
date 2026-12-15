@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use futures::TryStreamExt;
-use lancedb::query::{ExecutableQuery, QueryBase};
 use lancedb::DistanceType;
-use lancedb_caselaw_example::{embed_text, Endpoint};
+use lancedb::query::{ExecutableQuery, QueryBase};
+use lancedb_caselaw_example::{Endpoint, embed_text};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -15,7 +15,10 @@ use actix_web::middleware::Logger;
 
 /// Search caselaw chunks by embedding similarity (HTTP server)
 #[derive(Parser)]
-#[command(name = "query", about = "Search caselaw chunks by embedding similarity")]
+#[command(
+    name = "query",
+    about = "Search caselaw chunks by embedding similarity"
+)]
 struct Args {
     /// Embedding endpoint URL
     #[arg(long, default_value = "")]
@@ -85,26 +88,19 @@ async fn search(
     let query = match query.get("q") {
         Some(q) => q.clone(),
         None => {
-            return actix_web::HttpResponse::BadRequest()
-                .json(ErrorResponse {
-                    error: "missing query parameter 'q'".to_string(),
-                })
+            return actix_web::HttpResponse::BadRequest().json(ErrorResponse {
+                error: "missing query parameter 'q'".to_string(),
+            });
         }
     };
 
     // Open the table from the shared connection (cheap per-request)
-    let table = match state
-        .db
-        .open_table(&table_name)
-        .execute()
-        .await
-    {
+    let table = match state.db.open_table(&table_name).execute().await {
         Ok(t) => t,
         Err(e) => {
-            return actix_web::HttpResponse::NotFound()
-                .json(ErrorResponse {
-                    error: format!("table not found: {}", e),
-                })
+            return actix_web::HttpResponse::NotFound().json(ErrorResponse {
+                error: format!("table not found: {}", e),
+            });
         }
     };
 
@@ -113,16 +109,23 @@ async fn search(
     println!("{}: {} rows", table_name, row_count);
 
     // Embed the query
-    let query_vec = match embed_text(&query, &state.endpoint, &state.api_token, &state.embed_model)
-        .await
+    let query_vec = match embed_text(
+        &query,
+        &state.endpoint,
+        &state.api_token,
+        &state.embed_model,
+    )
+    .await
     {
         Ok(v) => v,
         Err(e) => {
-            return actix_web::HttpResponse::InternalServerError()
-                .json(ErrorResponse { error: e.to_string() })
+            return actix_web::HttpResponse::InternalServerError().json(ErrorResponse {
+                error: e.to_string(),
+            });
         }
     };
 
+    let query_start = std::time::Instant::now();
     // Run nearest-neighbor search
     let results = match table
         .query()
@@ -136,13 +139,15 @@ async fn search(
         Ok(stream) => match stream.try_collect::<Vec<_>>().await {
             Ok(batches) => batches,
             Err(e) => {
-                return actix_web::HttpResponse::InternalServerError()
-                    .json(ErrorResponse { error: e.to_string() })
+                return actix_web::HttpResponse::InternalServerError().json(ErrorResponse {
+                    error: e.to_string(),
+                });
             }
         },
         Err(e) => {
-            return actix_web::HttpResponse::InternalServerError()
-                .json(ErrorResponse { error: e.to_string() })
+            return actix_web::HttpResponse::InternalServerError().json(ErrorResponse {
+                error: e.to_string(),
+            });
         }
     };
 
@@ -151,32 +156,39 @@ async fn search(
     for batch in &results {
         for j in 0..batch.num_rows() {
             let text_col = batch.column_by_name("text");
-            let dist_col = batch
-                .column_by_name("_distance")
-                .and_then(|c| {
-                    c.as_ref()
-                        .as_any()
-                        .downcast_ref::<lancedb::arrow::arrow_array::Float32Array>()
-                });
+            let dist_col = batch.column_by_name("_distance").and_then(|c| {
+                c.as_ref()
+                    .as_any()
+                    .downcast_ref::<lancedb::arrow::arrow_array::Float32Array>()
+            });
 
             let text = text_col
                 .and_then(|c| {
-                    c.as_ref().as_any().downcast_ref::<lancedb::arrow::arrow_array::StringArray>()
+                    c.as_ref()
+                        .as_any()
+                        .downcast_ref::<lancedb::arrow::arrow_array::StringArray>()
                 })
                 .map(|a| a.value(j).to_string());
 
             let dist = dist_col.map(|a| a.value(j));
 
             if let (Some(text), Some(dist)) = (text, dist) {
-                search_results.push(SearchResult { distance: dist, text });
+                search_results.push(SearchResult {
+                    distance: dist,
+                    text,
+                });
             }
         }
     }
 
+    let start_micros_dur = start.elapsed().as_micros() as f64 / 1000.0;
+    let query_start_dur = query_start.elapsed().as_micros() as f64 / 1000.0;
     println!(
-        "{}: {} ms",
+        "{}: total = {} ms, emebdding = {} ms, query = {} ms",
         table_name,
-        start.elapsed().as_micros() as f64 / 1000.0
+        start_micros_dur,
+        start_micros_dur - query_start_dur,
+        query_start_dur
     );
     actix_web::HttpResponse::Ok().json(SearchResponse {
         query,

@@ -71,13 +71,12 @@ struct EmbedItem {
 // ---------------------------------------------------------------------------
 
 /// Shared reqwest client for embedding requests.
-static EMBED_CLIENT: std::sync::LazyLock<reqwest::Client> =
-    std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .build()
-            .unwrap()
-    });
+static EMBED_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .unwrap()
+});
 
 /// Embed a single text string via the oMLX embeddings endpoint.
 pub async fn embed_text(
@@ -109,7 +108,11 @@ pub async fn embed_text(
                 .with_context(|| format!("failed to parse embedding response: {}", body))?;
 
             Ok::<Vec<f32>, anyhow::Error>(
-                parsed.data.into_iter().flat_map(|item| item.embedding).collect(),
+                parsed
+                    .data
+                    .into_iter()
+                    .flat_map(|item| item.embedding)
+                    .collect(),
             )
         })();
 
@@ -120,7 +123,9 @@ pub async fn embed_text(
                     let delay = Duration::from_secs(1) + Duration::from_millis(attempt * 50);
                     println!(
                         "Retrying embedding request in {:?} on {} (attempt {}/10)...",
-                        delay, url, attempt + 1
+                        delay,
+                        url,
+                        attempt + 1
                     );
                     tokio::time::sleep(delay).await;
                 }
@@ -147,7 +152,10 @@ pub async fn embed_texts(
             let resp = client
                 .post(url)
                 .header("Authorization", format!("bearer {api_token}"))
-                .json(&BatchEmbedRequest { model, input: texts })
+                .json(&BatchEmbedRequest {
+                    model,
+                    input: texts,
+                })
                 .send()
                 .await
                 .context("failed to send embedding request")?;
@@ -160,7 +168,11 @@ pub async fn embed_texts(
             let parsed: EmbedResponse = serde_json::from_str(&body)
                 .with_context(|| format!("failed to parse embedding response: {}", body))?;
 
-            Ok(parsed.data.into_iter().map(|item| item.embedding).collect::<Vec<_>>())
+            Ok(parsed
+                .data
+                .into_iter()
+                .map(|item| item.embedding)
+                .collect::<Vec<_>>())
         })();
 
         match result.await {
@@ -170,7 +182,9 @@ pub async fn embed_texts(
                     let delay = Duration::from_secs(1) + Duration::from_millis(attempt * 50);
                     println!(
                         "Retrying embedding request in {:?} on {} (attempt {}/10)...",
-                        delay, url, attempt + 1
+                        delay,
+                        url,
+                        attempt + 1
                     );
                     tokio::time::sleep(delay).await;
                 }

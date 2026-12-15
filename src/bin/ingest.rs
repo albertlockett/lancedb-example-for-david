@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use lancedb::arrow::arrow_array::{
-    FixedSizeListArray, Int32Array, RecordBatch, Float32Array, StringArray,
+    FixedSizeListArray, Float32Array, Int32Array, RecordBatch, StringArray,
 };
-use lancedb::arrow::arrow_schema::{DataType, Field, Schema};
 use lancedb::arrow::arrow_buffer::NullBuffer;
-use lancedb_caselaw_example::{embed_texts, Endpoint};
+use lancedb::arrow::arrow_schema::{DataType, Field, Schema};
+use lancedb_caselaw_example::{Endpoint, embed_texts};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +14,10 @@ use tokio::sync::mpsc;
 
 /// Ingest caselaw text: chunk, embed via oMLX, write to LanceDB.
 #[derive(Parser)]
-#[command(name = "ingest", about = "Chunk, embed, and write caselaw text to LanceDB")]
+#[command(
+    name = "ingest",
+    about = "Chunk, embed, and write caselaw text to LanceDB"
+)]
 struct Args {
     /// Embedding endpoint URL
     #[arg(long, default_value = "")]
@@ -55,10 +58,20 @@ struct Args {
     /// Maximum total rows to write
     #[arg(long, default_value_t = 10000)]
     max_rows: usize,
+
+    /// Automatically skip already-ingested chunks (count rows in existing table)
+    #[arg(long)]
+    auto_skip: bool,
 }
 
-fn build_embedding_array(embeddings: &[Vec<f32>], dim: usize) -> Arc<dyn lancedb::arrow::arrow_array::Array> {
-    let inner_values: Vec<f32> = embeddings.iter().flat_map(|emb| emb.iter().copied()).collect();
+fn build_embedding_array(
+    embeddings: &[Vec<f32>],
+    dim: usize,
+) -> Arc<dyn lancedb::arrow::arrow_array::Array> {
+    let inner_values: Vec<f32> = embeddings
+        .iter()
+        .flat_map(|emb| emb.iter().copied())
+        .collect();
     let inner = Arc::new(Float32Array::from(inner_values));
     let field = Field::new("item", DataType::Float32, true);
     let validity = NullBuffer::from_iter(std::iter::repeat(true).take(embeddings.len()));
@@ -78,6 +91,8 @@ struct ChunkIterator {
     words: Vec<String>,
     total_emitted: usize,
     limit: usize,
+    skip: usize,
+    skipped: usize,
 }
 
 impl ChunkIterator {
@@ -88,10 +103,54 @@ impl ChunkIterator {
             words: Vec::new(),
             total_emitted: 0,
             limit,
+            skip: 0,
+            skipped: 0,
+        })
+    }
+
+    fn new_with_skip(
+        file: std::fs::File,
+        chunk_size: usize,
+        limit: usize,
+        skip: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            reader: BufReader::new(file),
+            chunk_size,
+            words: Vec::new(),
+            total_emitted: 0,
+            limit,
+            skip,
+            skipped: 0,
         })
     }
 
     fn next_chunk(&mut self) -> Result<Option<String>> {
+        // If we still need to skip chunks, consume them without returning
+        while self.skipped < self.skip {
+            loop {
+                let line = match self.reader.by_ref().lines().next() {
+                    Some(Ok(line)) => line,
+                    Some(Err(e)) => return Err(anyhow::anyhow!(e).context("failed to read line")),
+                    None => {
+                        if !self.words.is_empty() {
+                            self.skipped += 1;
+                            self.words.clear();
+                        }
+                        return Ok(None); // EOF during skip
+                    }
+                };
+                for word in line.split_whitespace() {
+                    self.words.push(word.to_string());
+                    if self.words.len() == self.chunk_size {
+                        self.skipped += 1;
+                        self.words.clear();
+                        break;
+                    }
+                }
+            }
+        }
+
         if self.total_emitted >= self.limit {
             return Ok(None);
         }
@@ -172,10 +231,10 @@ async fn consumer(
                 schema.clone(),
                 vec![
                     Arc::new(Int32Array::from(
-                        (start_id as i32..(start_id + n) as i32).collect::<Vec<_>>()
+                        (start_id as i32..(start_id + n) as i32).collect::<Vec<_>>(),
                     )),
                     Arc::new(StringArray::from(
-                        buffer.iter().map(|s| s.as_str()).collect::<Vec<_>>()
+                        buffer.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                     )),
                     Arc::new(build_embedding_array(&embeddings, embeddings[0].len())),
                 ],
@@ -204,10 +263,10 @@ async fn consumer(
             schema.clone(),
             vec![
                 Arc::new(Int32Array::from(
-                    (start_id as i32..(start_id + n) as i32).collect::<Vec<_>>()
+                    (start_id as i32..(start_id + n) as i32).collect::<Vec<_>>(),
                 )),
                 Arc::new(StringArray::from(
-                    buffer.iter().map(|s| s.as_str()).collect::<Vec<_>>()
+                    buffer.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
                 )),
                 Arc::new(build_embedding_array(&embeddings, embeddings[0].len())),
             ],
@@ -243,6 +302,7 @@ async fn main() -> Result<()> {
     println!("Overwrite: {}", args.overwrite);
     println!("Chunk size: {} words", args.chunk_size);
     println!("Batch size: {}", args.batch_size);
+    println!("Auto skip: {}", args.auto_skip);
     println!("Consumers: 4\n");
 
     let endpoint = Endpoint::new(&args.endpoint);
@@ -252,12 +312,41 @@ async fn main() -> Result<()> {
         .len();
     println!("Loaded {file_name}: {file_size} bytes\n");
 
-    // --- Probe: read first chunk and embed it to determine schema dimension ---
-    let probe_file = std::fs::File::open(input_path)
-        .with_context(|| format!("failed to open input file: {}", file_name))?;
-    let mut chunk_iter = ChunkIterator::new(probe_file, args.chunk_size, args.max_rows)?;
+    // --- Auto-skip: check existing table, connect to DB, create iterator ---
+    let db = lancedb::connect(&args.db)
+        .execute()
+        .await
+        .context("failed to open LanceDB database")?;
 
-    let first_chunk = chunk_iter.next_chunk()?.context("failed to read first chunk")?;
+    let mut skip_rows: usize = 0;
+    let table_exists = args.auto_skip && db.open_table(&args.table).execute().await.is_ok();
+
+    if table_exists {
+        let tbl = db.open_table(&args.table).execute().await?;
+        skip_rows = tbl.count_rows(None).await.unwrap_or(0);
+        if skip_rows > 0 {
+            println!(
+                "Table has {skip_rows} rows — skipping ahead {skip_rows} chunks, resuming from chunk {}",
+                skip_rows + 1
+            );
+        } else {
+            println!("No existing table, creating fresh");
+        }
+    }
+
+    let mut chunk_iter = if skip_rows > 0 {
+        let probe_file = std::fs::File::open(input_path)
+            .with_context(|| format!("failed to open input file: {}", file_name))?;
+        ChunkIterator::new_with_skip(probe_file, args.chunk_size, args.max_rows, skip_rows)?
+    } else {
+        let probe_file = std::fs::File::open(input_path)
+            .with_context(|| format!("failed to open input file: {}", file_name))?;
+        ChunkIterator::new(probe_file, args.chunk_size, args.max_rows)?
+    };
+
+    let first_chunk = chunk_iter
+        .next_chunk()?
+        .context("failed to read first chunk")?;
     println!("Probing embedding dimension...");
     let probe_embeddings = embed_texts(
         &[&first_chunk],
@@ -269,7 +358,7 @@ async fn main() -> Result<()> {
     let dim = probe_embeddings[0].len();
     println!("Embedding dimension: {}\n", dim);
 
-    // --- Create table schema and empty table ---
+    // --- Create table schema ---
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("text", DataType::Utf8, false),
@@ -283,34 +372,38 @@ async fn main() -> Result<()> {
         ),
     ]));
 
-    let db = lancedb::connect(&args.db)
-        .execute()
-        .await
-        .context("failed to open LanceDB database")?;
+    // --- Open or create table ---
+    let table = if !args.auto_skip || args.overwrite {
+        // Normal or overwrite mode: create (or recreate) table
+        if args.overwrite {
+            let _ = db.drop_table(&args.table, &[]).await;
+            println!("Creating new table '{}'\n", args.table);
+        } else {
+            println!("Using existing table '{}'\n", args.table);
+        }
 
-    if args.overwrite {
-        let _ = db.drop_table(&args.table, &[]).await;
-        println!("Creating new table '{}'\n", args.table);
+        let empty_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(Vec::<i32>::new())),
+                Arc::new(StringArray::from(Vec::<&str>::new())),
+                Arc::new(build_embedding_array(&[], dim)),
+            ],
+        )
+        .context("failed to build empty RecordBatch")?;
+
+        db.create_table(&args.table, empty_batch)
+            .execute()
+            .await
+            .context("failed to create LanceDB table")?
     } else {
-        println!("Using existing table '{}'\n", args.table);
-    }
-
-    let empty_batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int32Array::from(Vec::<i32>::new())),
-            Arc::new(StringArray::from(Vec::<&str>::new())),
-            Arc::new(build_embedding_array(&[], dim)),
-        ],
-    )
-    .context("failed to build empty RecordBatch")?;
-
-    let table = db.create_table(&args.table, empty_batch)
-        .execute()
-        .await
-        .context("failed to create LanceDB table")?;
-
-    // --- Create parallel consumer channels ---
+        // Auto-skip, table exists, don't overwrite — reopen existing
+        println!("Resuming ingestion into existing table '{}'\n", args.table);
+        db.open_table(&args.table)
+            .execute()
+            .await
+            .context("failed to open existing LanceDB table")?
+    };
     let num_consumers: usize = 8;
     let mut senders: Vec<mpsc::Sender<String>> = Vec::with_capacity(num_consumers);
     let mut receivers: Vec<mpsc::Receiver<String>> = Vec::with_capacity(num_consumers);
@@ -371,7 +464,10 @@ async fn main() -> Result<()> {
         total_batches += batches;
     }
 
-    println!("\nTotal rows: {} across {} batches\n", total_rows, total_batches);
+    println!(
+        "\nTotal rows: {} across {} batches\n",
+        total_rows, total_batches
+    );
     println!("=== Ingest complete ===");
     Ok(())
 }
