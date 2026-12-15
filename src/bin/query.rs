@@ -3,7 +3,7 @@ use clap::Parser;
 use futures::TryStreamExt;
 use lancedb::query::{ExecutableQuery, QueryBase};
 use lancedb::DistanceType;
-use lancedb_caselaw_example::embed_text;
+use lancedb_caselaw_example::{embed_text, Endpoint};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -66,7 +66,7 @@ struct ErrorResponse {
 #[derive(Clone)]
 struct AppState {
     db: Arc<lancedb::Connection>,
-    endpoint: String,
+    endpoint: Arc<Endpoint>,
     api_token: String,
     embed_model: String,
 }
@@ -199,9 +199,11 @@ async fn main() -> Result<()> {
         .await
         .context("failed to open LanceDB database")?;
 
+    let endpoint = Endpoint::new(&args.endpoint);
+
     let state = AppState {
         db: Arc::new(db),
-        endpoint: args.endpoint,
+        endpoint: Arc::new(endpoint),
         api_token: args.api_token,
         embed_model: args.embed_model,
     };

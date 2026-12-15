@@ -5,10 +5,12 @@ use lancedb::arrow::arrow_array::{
 };
 use lancedb::arrow::arrow_schema::{DataType, Field, Schema};
 use lancedb::arrow::arrow_buffer::NullBuffer;
-use lancedb_caselaw_example::embed_text;
+use lancedb_caselaw_example::{embed_texts, Endpoint};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::mpsc;
 
 /// Ingest caselaw text: chunk, embed via oMLX, write to LanceDB.
 #[derive(Parser)]
@@ -119,6 +121,106 @@ impl ChunkIterator {
     }
 }
 
+impl Iterator for ChunkIterator {
+    type Item = Result<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.next_chunk() {
+            Ok(Some(chunk)) => Some(Ok(chunk)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+/// Consumes chunks from a receiver, accumulates them into batches,
+/// batch-embeds, and writes to LanceDB.
+async fn consumer(
+    mut rx: mpsc::Receiver<String>,
+    endpoint: Endpoint,
+    api_token: String,
+    embed_model: String,
+    batch_size: usize,
+    table: lancedb::Table,
+    schema: Arc<Schema>,
+    _max_rows: usize,
+    id_counter: Arc<AtomicUsize>,
+) -> Result<(usize, usize)> {
+    // (rows_written, batches_completed)
+    let mut total: usize = 0;
+    let mut batch_count: usize = 0;
+    let mut buffer: Vec<String> = Vec::with_capacity(batch_size);
+
+    while let Some(chunk) = rx.recv().await {
+        buffer.push(chunk);
+
+        if buffer.len() == batch_size {
+            batch_count += 1;
+
+            // Embed the batch
+            let texts: Vec<_> = buffer.iter().map(|s| s.as_str()).collect();
+            let embeddings = embed_texts(&texts, &endpoint, &api_token, &embed_model)
+                .await
+                .context("batch embedding failed")?;
+
+            // Get unique start ID and advance the counter
+            let start_id: usize = id_counter.fetch_add(buffer.len(), Ordering::SeqCst);
+            let n = buffer.len();
+
+            // Build and write RecordBatch
+            let record = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(
+                        (start_id as i32..(start_id + n) as i32).collect::<Vec<_>>()
+                    )),
+                    Arc::new(StringArray::from(
+                        buffer.iter().map(|s| s.as_str()).collect::<Vec<_>>()
+                    )),
+                    Arc::new(build_embedding_array(&embeddings, embeddings[0].len())),
+                ],
+            )
+            .context("failed to build RecordBatch")?;
+
+            table.add(record).execute().await?;
+            total += n;
+            buffer.clear();
+        }
+    }
+
+    // Flush any remaining chunks
+    if !buffer.is_empty() {
+        batch_count += 1;
+
+        let texts: Vec<_> = buffer.iter().map(|s| s.as_str()).collect();
+        let embeddings = embed_texts(&texts, &endpoint, &api_token, &embed_model)
+            .await
+            .context("remaining batch embedding failed")?;
+
+        let start_id: usize = id_counter.fetch_add(buffer.len(), Ordering::SeqCst);
+        let n = buffer.len();
+
+        let record = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(
+                    (start_id as i32..(start_id + n) as i32).collect::<Vec<_>>()
+                )),
+                Arc::new(StringArray::from(
+                    buffer.iter().map(|s| s.as_str()).collect::<Vec<_>>()
+                )),
+                Arc::new(build_embedding_array(&embeddings, embeddings[0].len())),
+            ],
+        )
+        .context("failed to build RecordBatch")?;
+
+        table.add(record).execute().await?;
+        total += n;
+    }
+
+    Ok((total, batch_count))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -134,23 +236,52 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| "unknown".to_string());
 
     println!("=== LanceDB Caselaw Ingest ===\n");
-    println!("Endpoint:  {}", args.endpoint);
+    println!("Endpoints: {}", args.endpoint);
     println!("Model:     {}", args.embed_model);
     println!("Database:  {}", args.db);
     println!("Table:     {}", args.table);
     println!("Overwrite: {}", args.overwrite);
     println!("Chunk size: {} words", args.chunk_size);
-    println!("Batch size: {}\n", args.batch_size);
+    println!("Batch size: {}", args.batch_size);
+    println!("Consumers: 4\n");
+
+    let endpoint = Endpoint::new(&args.endpoint);
 
     let file_size = std::fs::metadata(input_path)
         .with_context(|| format!("failed to read file metadata: {}", file_name))?
         .len();
     println!("Loaded {file_name}: {file_size} bytes\n");
 
-    let file = std::fs::File::open(input_path)
+    // --- Probe: read first chunk and embed it to determine schema dimension ---
+    let probe_file = std::fs::File::open(input_path)
         .with_context(|| format!("failed to open input file: {}", file_name))?;
+    let mut chunk_iter = ChunkIterator::new(probe_file, args.chunk_size, args.max_rows)?;
 
-    let mut chunk_iter = ChunkIterator::new(file, args.chunk_size, args.max_rows)?;
+    let first_chunk = chunk_iter.next_chunk()?.context("failed to read first chunk")?;
+    println!("Probing embedding dimension...");
+    let probe_embeddings = embed_texts(
+        &[&first_chunk],
+        &endpoint,
+        &args.api_token,
+        &args.embed_model,
+    )
+    .await?;
+    let dim = probe_embeddings[0].len();
+    println!("Embedding dimension: {}\n", dim);
+
+    // --- Create table schema and empty table ---
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("text", DataType::Utf8, false),
+        Field::new(
+            "embedding",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+            ),
+            true,
+        ),
+    ]));
 
     let db = lancedb::connect(&args.db)
         .execute()
@@ -164,117 +295,83 @@ async fn main() -> Result<()> {
         println!("Using existing table '{}'\n", args.table);
     }
 
-    let mut total_rows: usize = 0;
-    let mut batch_count: usize = 0;
-    let mut next_id: i32 = 0;
-    let mut db_schema: Option<Arc<Schema>> = None;
+    let empty_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(Vec::<i32>::new())),
+            Arc::new(StringArray::from(Vec::<&str>::new())),
+            Arc::new(build_embedding_array(&[], dim)),
+        ],
+    )
+    .context("failed to build empty RecordBatch")?;
 
-    loop {
-        let mut batch_texts: Vec<String> = Vec::with_capacity(args.batch_size);
-        for _ in 0..args.batch_size {
-            match chunk_iter.next_chunk()? {
-                Some(chunk) => batch_texts.push(chunk),
-                None => break,
-            }
-        }
+    let table = db.create_table(&args.table, empty_batch)
+        .execute()
+        .await
+        .context("failed to create LanceDB table")?;
 
-        if batch_texts.is_empty() {
-            break;
-        }
+    // --- Create parallel consumer channels ---
+    let num_consumers: usize = 8;
+    let mut senders: Vec<mpsc::Sender<String>> = Vec::with_capacity(num_consumers);
+    let mut receivers: Vec<mpsc::Receiver<String>> = Vec::with_capacity(num_consumers);
 
-        batch_count += 1;
-        println!("Embedding batch {} ({} chunks)...", batch_count, batch_texts.len());
-
-        let batch_futures: Vec<_> = batch_texts.iter().map(|text| {
-            embed_text(text, &args.endpoint, &args.api_token, &args.embed_model)
-        }).collect();
-        let batch_embeddings: Vec<Vec<f32>> = futures::future::join_all(batch_futures)
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-
-        // On first batch, learn dimensions and create the table
-        let (schema, table) = if let Some(s) = &db_schema {
-            // Already created
-            let table = db.open_table(&args.table).execute().await?;
-            (s.clone(), table)
-        } else {
-            let dim = batch_embeddings[0].len();
-            let s = Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int32, false),
-                Field::new("text", DataType::Utf8, false),
-                Field::new(
-                    "embedding",
-                    DataType::FixedSizeList(
-                        Arc::new(Field::new("item", DataType::Float32, true)),
-                        dim as i32,
-                    ),
-                    true,
-                ),
-            ]));
-            let table = if args.overwrite {
-                let empty_batch = RecordBatch::try_new(
-                    s.clone(),
-                    vec![
-                        Arc::new(Int32Array::from(Vec::<i32>::new())),
-                        Arc::new(StringArray::from(Vec::<&str>::new())),
-                        Arc::new(build_embedding_array(&[], dim)),
-                    ],
-                )
-                .context("failed to build empty RecordBatch")?;
-                db.create_table(&args.table, empty_batch)
-                    .execute()
-                    .await
-                    .context("failed to create LanceDB table")?
-            } else {
-                match db.open_table(&args.table).execute().await {
-                    Ok(table) => table,
-                    Err(_) => {
-                        let empty_batch = RecordBatch::try_new(
-                            s.clone(),
-                            vec![
-                                Arc::new(Int32Array::from(Vec::<i32>::new())),
-                                Arc::new(StringArray::from(Vec::<&str>::new())),
-                                Arc::new(build_embedding_array(&[], dim)),
-                            ],
-                        )
-                        .context("failed to build empty RecordBatch")?;
-                        db.create_table(&args.table, empty_batch)
-                            .execute()
-                            .await
-                            .context("failed to create LanceDB table")?
-                    }
-                }
-            };
-            db_schema = Some(s.clone());
-            (s, table)
-        };
-
-        let n = batch_texts.len();
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int32Array::from(
-                    (next_id..next_id + n as i32).collect::<Vec<_>>()
-                )),
-                Arc::new(StringArray::from(
-                    batch_texts.iter().map(|s| s.as_str()).collect::<Vec<_>>()
-                )),
-                Arc::new(build_embedding_array(&batch_embeddings, batch_embeddings[0].len())),
-            ],
-        )
-        .context("failed to build RecordBatch")?;
-
-        table.add(batch).execute().await?;
-        total_rows += n;
-        next_id += n as i32;
-
-        let progress = (total_rows as f64 / args.max_rows as f64 * 100.0).min(100.0) as usize;
-        println!("  Progress: {}% ({} of {} rows) - batch {} completed",
-            progress, total_rows, args.max_rows, batch_count);
+    for _ in 0..num_consumers {
+        let (tx, rx) = mpsc::channel(50);
+        senders.push(tx);
+        receivers.push(rx);
     }
 
-    println!("\nTotal rows: {} across {} batches\n", total_rows, batch_count);
+    // Shared ID counter for unique IDs across all consumers
+    let id_counter = Arc::new(AtomicUsize::new(1));
+
+    // --- Spawn consumer tasks ---
+    let consumer_handles: Vec<_> = receivers
+        .into_iter()
+        .map(|rx| {
+            tokio::spawn(consumer(
+                rx,
+                endpoint.clone(),
+                args.api_token.clone(),
+                args.embed_model.clone(),
+                args.batch_size,
+                table.clone(),
+                schema.clone(),
+                args.max_rows,
+                id_counter.clone(),
+            ))
+        })
+        .collect();
+
+    // --- Producer: send first probe chunk, then round-robin the rest ---
+    let mut sender_idx: usize = 0;
+
+    // Send the probe chunk into the channel
+    senders[sender_idx].send(first_chunk).await?;
+    sender_idx = (sender_idx + 1) % num_consumers;
+
+    // Send remaining chunks round-robin across consumers
+    for chunk in chunk_iter {
+        let chunk = chunk?;
+        senders[sender_idx].send(chunk).await?;
+        sender_idx = (sender_idx + 1) % num_consumers;
+    }
+
+    // Drop all senders to close channels and signal consumers to finish
+    drop(senders);
+
+    // --- Collect results from all consumers ---
+    let mut total_rows: usize = 0;
+    let mut total_batches: usize = 0;
+
+    for (i, handle) in consumer_handles.into_iter().enumerate() {
+        let (rows, batches) = handle
+            .await
+            .context(format!("consumer task {} panicked", i))??;
+        total_rows += rows;
+        total_batches += batches;
+    }
+
+    println!("\nTotal rows: {} across {} batches\n", total_rows, total_batches);
     println!("=== Ingest complete ===");
     Ok(())
 }
